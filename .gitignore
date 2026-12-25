@@ -1,0 +1,19 @@
+*.swp
+__pycache__
+.pytest_cache
+.venv
+*.egg-info
+
+# CDK asset staging directory
+.cdk.staging
+cdk.out
+
+.venv/
+cdk.out/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+.env.*
+.aws/
+test_results/
