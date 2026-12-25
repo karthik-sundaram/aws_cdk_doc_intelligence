@@ -16,6 +16,26 @@ flowchart LR
     End <--> Jobs
 ~~~
 
+## Phase 3: isolated worker network
+
+Both existing Lambda functions share a security group and two isolated /24 subnets in separate Ohio availability zones in a 10.0.0.0/16 VPC. DNS resolution and hostnames are enabled. There is no NAT, internet gateway, public subnet, default route, or custom network ACL.
+
+| Caller or flow | Network path |
+| --- | --- |
+| Initiator and completion: Textract StartExpenseAnalysis; completion: GetExpenseAnalysis | The regional Textract hostname resolves to the interface endpoint through private DNS. The endpoint has an interface in each worker subnet and accepts HTTPS only from the worker security group. |
+| Both workers: DynamoDB GetItem and PutItem | DynamoDB gateway endpoint on both route tables; worker HTTPS egress targets the AWS-managed DynamoDB prefix list. |
+| Completion: S3 PutObject | S3 gateway endpoint on both route tables; worker HTTPS egress targets the AWS-managed S3 prefix list. |
+| Textract reads the source S3 version and publishes through SNS/KMS | Service-side traffic, not through the worker VPC. Bucket policies do not require a source VPC endpoint. |
+| S3 invokes Lambda; SNS delivers to SQS; Lambda polls SQS, routes async failures, and captures standard logs | AWS-managed operations, not SDK calls from worker code. No SQS, SNS, KMS, CloudWatch Logs, Lambda, or STS endpoint is required. |
+
+Neither application security group has unrestricted outbound access. The worker group has no inbound rules. Security groups are stateful, so Textract replies require no endpoint egress rule. DNS uses the Amazon-provided VPC resolver.
+
+The function IDs and application grants are unchanged. Each existing worker role gains only the [six EC2 permissions Lambda needs for Hyperplane ENIs](https://docs.aws.amazon.com/lambda/latest/dg/configuration-vpc.html), with the AWS-documented wildcard resource scope. A conditional deny blocks these actions when called by the function code. The scoped CloudWatch logging policy remains intact.
+
+This network targets Ohio: the stack maps the region to its AWS-managed prefix-list IDs, not fixed CIDRs. EC2 advertised the Textract interface service and regional private DNS name in all three Ohio AZs; the installed CDK supports the Textract endpoint construct. Live processing still needs an integration test. Pause uploads and drain pending work before updating; initial Lambda VPC attachment can take several minutes. Future cross-region calls, public internet access, and new SDK services need a separate connectivity review.
+
+At an assumed [PrivateLink rate](https://aws.amazon.com/privatelink/pricing/) of $0.01 per AZ-hour, two Textract endpoint interfaces add about **$14.60 per 730-hour month**, even when idle, plus $0.01/GB in the first data tier. Gateway endpoints have no additional endpoint charge. Existing Textract, KMS, and other service charges are separate.
+
 ## Resource inventory
 
 | Resource | Design |

@@ -1,6 +1,6 @@
 ﻿# Hospital Invoice Intelligence
 
-Phase 2 processes synthetic PDF invoices asynchronously in AWS. It keeps the existing input/output buckets and invoice arithmetic checks. New uploads generate version-specific JSON in the output bucket.
+The pipeline processes synthetic PDF invoices asynchronously in AWS and writes version-specific JSON results. Phase 3 puts both existing application Lambdas in isolated subnets without changing the invoice logic.
 
 - [CDK stack](hospital_invoice_intelligence/hospital_invoice_intelligence_stack.py): infrastructure.
 - [Lambda modules](invoice_lambda/): upload submission, completion, DynamoDB state, extraction and validation.
@@ -23,7 +23,7 @@ Tests mock AWS clients, including Textract; they do not require AWS credentials.
 
 ## Deploy and test only after approval
 
-Use the existing CDK bootstrap in Ohio. Pause uploads before updating the Phase 1 stack. Review the diff for changes to the existing input bucket (versioning should be an in-place update), output bucket and function; do not continue if the diff shows a bucket replacement.
+Use the existing CDK bootstrap in Ohio. Pause uploads and drain in-flight work before updating. Phase 3 should add network resources and update the existing Lambdas and execution policies in place. Do not proceed if the diff shows an unexpected replacement or deletion.
 
 ~~~powershell
 $env:AWS_REGION = 'us-east-2'
@@ -31,7 +31,7 @@ $env:AWS_DEFAULT_REGION = 'us-east-2'
 $stack = 'HospitalInvoiceIntelligenceStack'
 
 aws sts get-caller-identity
-cdk diff $stack --no-lookups --no-change-set
+cdk diff $stack --no-lookups --method=template
 cdk deploy $stack --require-approval broadening
 
 $stackOutputs = @{}
@@ -41,6 +41,19 @@ $inputBucket = $stackOutputs.InputBucketName
 $outputBucket = $stackOutputs.OutputBucketName
 aws s3api get-bucket-versioning --bucket $inputBucket
 ~~~
+
+### Verify Phase 3 networking
+
+After an approved deployment, wait for both functions to show Active/Successful. Check that they use the same VPC, two subnets, and worker security group. Verify all three endpoints are available and the gateway endpoints list both route tables.
+
+~~~powershell
+foreach ($functionName in @($stackOutputs.ProcessorFunctionName, $stackOutputs.CompletionFunctionName)) {
+    aws lambda get-function-configuration --function-name $functionName --query '{State:State,Update:LastUpdateStatus,Network:VpcConfig}'
+}
+aws ec2 describe-vpc-endpoints --filters "Name=vpc-id,Values=$($stackOutputs.InvoiceVpcId)" --query 'VpcEndpoints[].{Service:ServiceName,State:State,Type:VpcEndpointType,PrivateDNS:PrivateDnsEnabled,Subnets:SubnetIds,RouteTables:RouteTableIds}'
+~~~
+
+### Upload and check results
 
 After versioning is first enabled, [AWS recommends waiting 15 minutes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/versioning-workflows.html) before writes. Phase 1 objects with null version IDs are not processed automatically; re-upload the samples to create real versions.
 
@@ -58,6 +71,8 @@ aws dynamodb get-item --table-name $stackOutputs.JobTableName --consistent-read 
 Match results to samples using the JSON's source key (and version ID). With accurate Textract extraction: INV-101 **PASS**, INV-102 **FAIL** ($10 discrepancy), INV-103 **REVIEW**, INV-104 **PASS**. All four should be **COMPLETED** in DynamoDB, regardless of the business verdict. Phase 1 output JSON is unchanged under its original prefix. Uploading the same file again to the same key creates a **new version** and a second result; a duplicate notification for the same version does not.
 
 ## Troubleshooting
+
+Check both log groups and failure queues after the smoke test. A runtime connection timeout can indicate a missing gateway route, a security group or prefix-list mismatch, or disabled Textract private DNS. An S3 access error returned by Textract instead points to the source version or service-side permissions.
 
 ~~~powershell
 aws logs tail $stackOutputs.ProcessorLogGroupName --since 30m
@@ -92,5 +107,7 @@ cdk destroy $stack
 Destroy schedules deletion of the SNS encryption key. Use the S3 console's **Empty** action instead of the loop for bulk cleanup if preferred.
 
 ## Estimated cost
+
+Phase 3 adds about **$14.60 per 730-hour month** for the Textract interface endpoint across two AZs at $0.01/AZ-hour, plus data processing (about $0.01/GB in the first tier). S3 and DynamoDB gateway endpoints have no endpoint fee. See [AWS PrivateLink pricing](https://aws.amazon.com/privatelink/pricing/); the interface endpoint incurs hourly charges even when the pipeline is idle.
 
 Four single-page analyses at an assumed [$0.01/page](https://aws.amazon.com/textract/pricing/) cost about **$0.04**, before credits or retries; verify the regional price in Ohio. A [customer-managed KMS key](https://aws.amazon.com/kms/pricing/) adds about **$1/month prorated** while active, plus negligible request charges at this volume. The first two rotations can add key-version charges if the stack is kept long term. With four uploads, one completion each and small files, baseline Lambda, SNS, SQS, DynamoDB, CloudWatch and S3 usage should be cents or less; SQS idle polling, repeated analysis, retained versions and table growth can add to this. This is not a spending cap.
