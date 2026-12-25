@@ -1,48 +1,65 @@
-﻿# Phase 1 architecture
+﻿# Phase 2 architecture
 
 ~~~mermaid
 flowchart LR
-    Operator -->|Upload single-page PDF| Input[(Private input S3 bucket)]
-    Input -->|ObjectCreated: .pdf| Lambda[Python 3.12 Lambda]
-    Lambda -->|AnalyzeExpense with bucket and key| Textract[Amazon Textract]
-    Textract -->|Read source object with caller authorization| Input
-    Textract -->|Fields and confidence| Lambda
-    Lambda -->|Parse and validate with Decimal| Lambda
-    Lambda -->|Write JSON| Output[(Private output S3 bucket)]
-    Lambda -->|Processing metadata| Logs[CloudWatch Logs]
+    Upload[Upload PDF version] --> Input[(Existing input S3)]
+    Input -->|ObjectCreated .pdf| Start[Initiator Lambda]
+    Start -->|StartExpenseAnalysis| Textract[Asynchronous Textract]
+    Start -->|Exhausted async delivery| StartDLQ[Initiator failure queue]
+    Textract -->|Assumed publish role| SNS[Encrypted AmazonTextract SNS topic]
+    SNS -->|Raw notification| Queue[Completion SQS]
+    Queue --> End[Completion Lambda]
+    Queue -->|5 receives| DLQ[Completion DLQ]
+    End -->|GetExpenseAnalysis; Start on bounded retry| Textract
+    End -->|Conditional JSON write| Output[(Existing output S3)]
+    Start <--> Jobs[(DynamoDB job state)]
+    End <--> Jobs
 ~~~
 
-## Infrastructure and dependencies
+## Resource inventory
 
-The Python CDK stack generates two S3 buckets with SSE-S3 and full public access blocks, plus HTTPS-only bucket policies. It packages the Lambda source as a bootstrap S3 asset and creates a function (256 MiB, 120-second timeout), an execution role and policy, and a seven-day CloudWatch log group. Stack outputs expose both bucket names, the function name and the log group.
-
-CDK's S3 notification construct creates a bucket notification custom resource, its provider Lambda and a separate deployment-time provider role. This sets the notification after the processor's invoke permission exists and avoids a dependency cycle between the function and input bucket. No queue or database is used. Buckets are removed only when empty; the stack does not include an automatic object-deletion provider.
-
-## IAM permission flow
-
-| Identity | Action and authorization |
+| Resource | Design |
 | --- | --- |
-| CDK operator and bootstrap roles | In the standard CDK bootstrap, the operator assumes the deployment and file publishing roles; the latter uploads source assets to bootstrap S3. The deployment role submits the stack and passes the CloudFormation execution role. The existing CDKToolkit stack is reused. |
-| CloudFormation | Assumes the bootstrap execution role via its trust policy to create/update stack resources and pass the processor/provider runtime roles to Lambda. |
-| CDK notification provider | A separate Lambda role lets the provider configure S3 bucket notifications during stack operations. It does not process invoices. |
-| S3 | Invokes the processor asynchronously via a Lambda resource policy restricted to the input bucket ARN and stack account. |
-| Lambda service and processor | Lambda assumes the processor role via its Lambda service trust policy. The role authorizes synchronous Textract AnalyzeExpense and the input .pdf object read used by Textract, output PutObject under results/, and CloudWatch stream creation/writes only for the processor log group. AnalyzeExpense requires Resource "*" because it has no resource-level authorization; no other Textract actions are granted. |
-| Operator after deployment | The operator's own identity needs the permissions to upload samples, read results and logs, and empty the buckets during cleanup. |
+| Existing S3 buckets and trigger | Keep construct IDs and data. Enable input versioning in place; keep SSE-S3, HTTPS-only policies and public-access blocks. The existing S3 notification custom resource and invocation permission target the original Lambda, now the initiator. |
+| Initiator Lambda | Existing function, role and log group IDs. Python 3.12, 256 MiB, 45-second timeout, two async retries, two-hour maximum event age and SQS failure destination. |
+| Textract notification | Topic name begins with AmazonTextract, encrypted with a customer-managed KMS key; raw SNS delivery to SQS. |
+| SQS | Standard completion queue (SSE-SQS, four-day retention, 720-second visibility = six times completion timeout); two separate encrypted failure queues with 14-day retention. |
+| Completion Lambda | Python 3.12, 256 MiB, 120-second timeout; event-source batch size 1 and maximum concurrency 10. Both worker log groups retain logs seven days. |
+| DynamoDB | On-demand, encrypted, single partition key doc_id, no GSI or scans. The table stores the source version, status, current/previous job ID during transition, attempt, retry count, revision, lease, timestamps, error code, and output location. |
 
-Trust policies identify who can assume a role. Identity policies grant API actions to the assumed role. Resource policies control access to a resource directly (for example, allowing S3 to invoke Lambda or denying insecure transport to the buckets).
+## IAM relationships
 
-## Extraction and validation
+| Caller | Permissions |
+| --- | --- |
+| CDK operator/bootstrap roles | File publishing and CloudFormation execution stay in existing CDK bootstrap roles. The notification custom-resource provider retains its separate deployment-time role. |
+| S3 | Lambda resource policy allows invocation only from the input bucket ARN and stack account. |
+| Initiator role | Reads input PDF versions, calls StartExpenseAnalysis, passes only the designated role to Textract, reads and conditionally puts items in the job table, writes to its log group, and sends to the initiation failure queue. |
+| Textract publish role | Trusted by Textract with source account and regional Textract ARN conditions. Publishes only to the completion topic and can generate data keys/decrypt only with that topic's key. |
+| SNS | Completion queue policy allows SendMessage from the designated topic ARN. SQS uses service-managed SSE, so the publisher and consumer need no SQS KMS grants. |
+| Completion role | Consumes only the completion queue; reads and conditionally puts job records; calls GetExpenseAnalysis; writes only new result objects under results/by-document/ and to its own logs. On explicit transient failure it can also read the source PDF version, call StartExpenseAnalysis, and pass the same notification role. |
 
-The handler URL-decodes each event key and passes the source S3 reference to Textract. The parser maps normalized summary fields and all line item groups, preserves detected text and confidence, and uses the highest-confidence detection for repeated field types. It uses explicit currency or unambiguous summary currency metadata when available and does not infer it from a dollar sign. It does not combine multiple invoices into one record.
+Textract Start/Get do not support resource-level permissions, so only these action names use Resource "*". The publish role's source ARN wildcard covers Textract job resources from the same region/account; job IDs do not exist when configuring the role.
 
-Validation uses Decimal and an inclusive $0.01 tolerance. Calculated subtotal sums stated line amounts, and calculated total uses the stated subtotal, shipping and applicable tax so the checks can find independent discrepancies. A missing shipping charge is not treated as zero. Missing tax contributes nothing for this tax-free dataset but remains null in the extracted fields. Arithmetic inputs are required for their checks; vendor, identifiers, date, currency and descriptions are captured when available, not required for an arithmetic PASS. A confirmed discrepancy takes precedence over missing data; every check is retained. Discrepancy is stated minus calculated. Results use strings for exact decimal values.
+## Identity and state transitions
 
-API failures are processing errors, not invoice statuses. The handler logs safe metadata, continues processing other records in the batch and raises a sanitized error if any record failed. A retry can reprocess successful records. An empty or unusable extraction can return REVIEW, with no fabricated subtotal or total. Output keys are results/by-key/<source-key>.json, or a deterministic SHA-256 key in results/by-hash/ if the full output key exceeds the S3 key limit.
+1. Hash the input bucket, decoded object key, and exact S3 VersionId into doc_id. Textract receives that exact version and uses doc_id as JobTag. The worker uses a strongly consistent primary-key read and checks the stored JobId to reject stale notifications; no reverse lookup or eventually consistent index is required.
+2. Register **SUBMITTING** with a conditional create. Every state update is a conditional write against the record's revision. The submission claim uses a lease longer than its invocation budget. Persist the notification channel, and derive ClientRequestToken from doc_id plus attempt number. Reclaim an expired lease and retry the same parameters/token when interrupted; the same token returns the original JobId within Textract's seven-day window. The application stops uncertain submission recovery at six days rather than risk a new job.
+3. Persist JobId as **SUBMITTED** before returning. A completion notification that races this write retries an active lease; if the lease expires, it can also recover the original JobId via the same token.
+4. Claim **PROCESSING** with a 150-second lease. Read authoritative Textract status and paginate with NextToken. Reuse extraction mapping and Decimal arithmetic. Merge fragments only for the same ExpenseIndex; do not combine distinct expenses into one invoice. Output retains the source version, job ID, raw extracted values/confidence, and arithmetic findings. PASS/FAIL/REVIEW are independent of pipeline state.
+5. Write output with S3 If-None-Match: * to results/by-document/<doc_id>.json, then commit **COMPLETED**. If an earlier delivery already wrote the same object's result, a precondition failure allows the checkpoint without overwriting it. A crashed PROCESSING worker can be reclaimed after lease expiry. Keep the output prefix exclusive to this pipeline.
+6. A recognized transient failed job moves back to **SUBMITTING** with a new attempt token (at most two resubmissions). The prior job ID remains available so its SQS message can resume an interrupted resubmission. Ignore stale notices after the next JobId is persisted. Partial, permanent, unclassified, or exhausted job failures are **FAILED**, with no business JSON.
 
-## Limits and Phase 2
+## Retry and failure handling
 
-- Single-page PDFs with a lowercase .pdf suffix only. Unsupported documents may be rejected by Textract; the app does not preflight PDFs or split pages.
-- Synthetic USD invoices and US-style numbers only. No currency conversion, tax inference, credit memo rules, or confidence threshold. Arithmetic PASS is not proof of extraction accuracy or invoice authenticity.
-- S3 events can duplicate or arrive out of order. Output overwrites prevent duplicate files, not duplicate billing. An upload that overwrites a source key before processing may make an earlier event read the newer object.
-- Use synthetic inputs only for this learning phase. Outputs include extracted invoice data even though logs omit it. Production would need retention, access and data-handling decisions plus failure alarms.
-- Phase 2: object versioning and event-aware idempotency, explicit retry/backpressure and failure routing, asynchronous multipage analysis, and extraction-quality monitoring based on annotated examples.
+| Situation | Behavior |
+| --- | --- |
+| Duplicate S3 event or concurrent claim | Conditional create/CAS permits one claim. Already submitted/terminal events are no-ops. Active claim conflicts retry instead of acknowledging a possibly interrupted delivery. |
+| AWS throttling or transient SDK/API transport error | Standard SDK mode with exponential backoff/jitter and up to three attempts per request. Failed S3 async deliveries retry through Lambda then reach the initiator failure queue; failed completion deliveries reappear after visibility timeout and eventually reach the completion DLQ. |
+| Completion or output write interrupted | Redelivery reclaims an expired lease. API failures are not business FAIL; the job remains retryable. An already committed S3 result is not replaced on replay. |
+| Textract FAILED with explicitly transient error code/message | New Textract attempt, at most three submissions total; unknown messages are not presumed transient. |
+| Textract PARTIAL_SUCCESS or unsupported document | Terminal pipeline failure; partial extraction is not silently validated. S3 access or configuration errors are diagnosable via failure queues rather than assumed to be permanent document failures. |
+| Unversioned or malformed event | Reject through normal delivery retries/DLQ. Do not read a mutable latest object. |
+
+## Limitations and operations
+
+Delivery is at least once, not exactly once. One original version may make multiple Get calls or start a new Textract job after an explicit transient failure. Processing one version cannot overwrite another version's result. A missing notification or exhausted delivery needs operator investigation/replay; there is no scheduled reconciler. Textract JobIds/results expire after seven days; redrive promptly. Persisted state and object versions are not expired automatically. Large paginated responses must fit in the completion function's memory and runtime, and documents with multiple Textract expense indices are sent to business REVIEW instead of attempting per-invoice outputs. The samples are synthetic; live extraction accuracy and the semantics of multi-page invoices require deployment testing.

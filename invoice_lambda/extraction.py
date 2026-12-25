@@ -71,11 +71,27 @@ def parse_expense(response: object) -> tuple[dict[str, Field | None], list[dict[
     if len(documents) != 1 or pages != 1:
         return parse_fields(None, SUMMARY), []
 
-    document = mapping(documents[0])
-    summary = parse_fields(document.get("SummaryFields"), SUMMARY)
-    items = [
-        parse_fields(mapping(item).get("LineItemExpenseFields"), LINE)
-        for group in entries(document.get("LineItemGroups"))
-        for item in entries(mapping(group).get("LineItems"))
-    ]
-    return summary, items
+    return parse_documents(documents)
+
+
+def parse_async_expense(documents: list[dict]) -> tuple[dict[str, Field | None], list[dict[str, Field | None]]]:
+    """Merge result fragments for one Textract expense, not distinct invoices."""
+    if len(documents) > 1:
+        indexes = {mapping(document).get("ExpenseIndex") for document in documents}
+        if len(indexes) != 1 or None in indexes:
+            return parse_documents([])
+    return parse_documents(documents)
+
+
+def parse_documents(documents: list[dict]) -> tuple[dict[str, Field | None], list[dict[str, Field | None]]]:
+    summary_fields = []
+    items = []
+    for raw in documents:
+        document = mapping(raw)
+        summary_fields.extend(entries(document.get("SummaryFields")))
+        items.extend(
+            parse_fields(mapping(item).get("LineItemExpenseFields"), LINE)
+            for group in entries(document.get("LineItemGroups"))
+            for item in entries(mapping(group).get("LineItems"))
+        )
+    return parse_fields(summary_fields, SUMMARY), items
