@@ -1,7 +1,8 @@
 ﻿from pathlib import Path
 
-from aws_cdk import Aws, CfnOutput, Duration, RemovalPolicy, Stack
+from aws_cdk import Aws, CfnMapping, CfnOutput, Duration, RemovalPolicy, Stack
 from aws_cdk import aws_dynamodb as dynamodb
+from aws_cdk import aws_ec2 as ec2
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_kms as kms
 from aws_cdk import aws_lambda as lambda_
@@ -14,6 +15,16 @@ from aws_cdk import aws_sns as sns
 from aws_cdk import aws_sns_subscriptions as subscriptions
 from aws_cdk import aws_sqs as sqs
 from constructs import Construct
+
+
+ENI_ACTIONS = [
+    "ec2:CreateNetworkInterface",
+    "ec2:DescribeNetworkInterfaces",
+    "ec2:DescribeSubnets",
+    "ec2:DeleteNetworkInterface",
+    "ec2:AssignPrivateIpAddresses",
+    "ec2:UnassignPrivateIpAddresses",
+]
 
 
 class HospitalInvoiceIntelligenceStack(Stack):
@@ -96,11 +107,13 @@ class HospitalInvoiceIntelligenceStack(Stack):
             actions=["s3:PutObject"], resources=[output_bucket.arn_for_objects("results/by-document/*")],
         ))
 
+        vpc, isolated_subnets, worker_security_group = self._private_network()
         initiator = lambda_.Function(
             self, "Processor",
             runtime=lambda_.Runtime.PYTHON_3_12, handler="start.lambda_handler", code=code,
             role=initiator_role, log_group=initiator_logs, memory_size=256, timeout=Duration.seconds(45),
             environment={**shared_env, "INPUT_BUCKET": input_bucket.bucket_name},
+            vpc=vpc, vpc_subnets=isolated_subnets, security_groups=[worker_security_group],
             retry_attempts=2, max_event_age=Duration.hours(2),
             on_failure=destinations.SqsDestination(failures),
         )
@@ -109,7 +122,12 @@ class HospitalInvoiceIntelligenceStack(Stack):
             runtime=lambda_.Runtime.PYTHON_3_12, handler="complete.lambda_handler", code=code,
             role=completion_role, log_group=completion_logs, memory_size=256, timeout=completion_timeout,
             environment={**shared_env, "OUTPUT_BUCKET": output_bucket.bucket_name},
+            vpc=vpc, vpc_subnets=isolated_subnets, security_groups=[worker_security_group],
         )
+        for function, role in ((initiator, initiator_role), (completion, completion_role)):
+            # Apply the ENI grant and endpoint routes before updating each function.
+            function.node.add_dependency(vpc, role)
+
         input_bucket.add_event_notification(
             s3.EventType.OBJECT_CREATED, notifications.LambdaDestination(initiator),
             s3.NotificationKeyFilter(suffix=".pdf"),
@@ -127,8 +145,67 @@ class HospitalInvoiceIntelligenceStack(Stack):
             "CompletionQueueUrl": queue.queue_url,
             "CompletionDeadLetterQueueUrl": dead_letters.queue_url,
             "InitiatorFailureQueueUrl": failures.queue_url,
+            "InvoiceVpcId": vpc.vpc_id,
         }.items():
             CfnOutput(self, name, value=value)
+
+    def _private_network(self) -> tuple[ec2.Vpc, ec2.SubnetSelection, ec2.ISecurityGroup]:
+        vpc = ec2.Vpc(
+            self, "InvoiceVpc",
+            ip_addresses=ec2.IpAddresses.cidr("10.0.0.0/16"),
+            max_azs=2, nat_gateways=0, create_internet_gateway=False,
+            enable_dns_support=True, enable_dns_hostnames=True,
+            restrict_default_security_group=False,
+            subnet_configuration=[
+                ec2.SubnetConfiguration(name="Workers", subnet_type=ec2.SubnetType.PRIVATE_ISOLATED,
+                                        cidr_mask=24),
+            ],
+        )
+        isolated = ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_ISOLATED)
+        textract_sg = ec2.SecurityGroup(
+            vpc, "TextractSecurityGroup", vpc=vpc, allow_all_outbound=False,
+        )
+        # IDs identify AWS-managed lists (not their changing CIDRs). Region-keying
+        # prevents accidentally using an Ohio prefix list in another region.
+        prefix_lists = CfnMapping(self, "GatewayPrefixLists", mapping={
+            "us-east-2": {"S3": "pl-7ba54012", "DynamoDB": "pl-4ca54025"},
+        })
+        gateway_services = (
+            ("S3", ec2.GatewayVpcEndpointAwsService.S3),
+            ("DynamoDB", ec2.GatewayVpcEndpointAwsService.DYNAMODB),
+        )
+        for service, endpoint_service in gateway_services:
+            vpc.add_gateway_endpoint(f"{service}Endpoint", service=endpoint_service, subnets=[isolated])
+
+        # CDK's L2 renders prefix-list rules separately. Declare the egress
+        # inline at creation so EC2 never applies its default allow-all rule.
+        egress = ec2.CfnSecurityGroup.EgressProperty
+        worker_group = ec2.CfnSecurityGroup(
+            vpc, "LambdaSecurityGroup", vpc_id=vpc.vpc_id, group_description="Invoice worker HTTPS egress",
+            security_group_egress=[
+                egress(ip_protocol="tcp", from_port=443, to_port=443,
+                       destination_security_group_id=textract_sg.security_group_id),
+                *[
+                    egress(ip_protocol="tcp", from_port=443, to_port=443,
+                           destination_prefix_list_id=prefix_lists.find_in_map(Aws.REGION, service))
+                    for service, _ in gateway_services
+                ],
+            ],
+        )
+        # A separate ingress resource avoids an SG cross-reference cycle.
+        ec2.CfnSecurityGroupIngress(
+            vpc, "TextractIngress", group_id=textract_sg.security_group_id,
+            source_security_group_id=worker_group.attr_group_id,
+            ip_protocol="tcp", from_port=443, to_port=443, description="HTTPS from invoice Lambdas",
+        )
+        vpc.add_interface_endpoint(
+            "TextractEndpoint", service=ec2.InterfaceVpcEndpointAwsService.TEXTRACT,
+            subnets=isolated, security_groups=[textract_sg], private_dns_enabled=True, open=False,
+        )
+        worker_sg = ec2.SecurityGroup.from_security_group_id(
+            vpc, "LambdaConnections", worker_group.attr_group_id, mutable=False, allow_all_outbound=False,
+        )
+        return vpc, isolated, worker_sg
 
     def _log_group(self, construct_id: str) -> logs.LogGroup:
         return logs.LogGroup(self, construct_id, retention=logs.RetentionDays.ONE_WEEK,
@@ -141,5 +218,11 @@ class HospitalInvoiceIntelligenceStack(Stack):
         ))
         role.add_to_policy(iam.PolicyStatement(
             actions=["dynamodb:GetItem", "dynamodb:PutItem"], resources=[jobs.table_arn],
+        ))
+        role.add_to_policy(iam.PolicyStatement(actions=ENI_ACTIONS, resources=["*"]))
+        # Lambda's service-side ENI operations do not carry a source function ARN.
+        role.add_to_policy(iam.PolicyStatement(
+            effect=iam.Effect.DENY, actions=ENI_ACTIONS, resources=["*"],
+            conditions={"Null": {"lambda:SourceFunctionArn": "false"}},
         ))
         return role
