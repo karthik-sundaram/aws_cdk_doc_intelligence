@@ -1,4 +1,4 @@
-﻿import os
+import os
 from time import time
 from typing import Any
 from urllib.parse import unquote_plus
@@ -21,7 +21,7 @@ def submit(
     # change the arguments of an uncertain attempt that must reuse its token.
     channel = item.get("channel") or channel
     claimed = jobs.claim(item, lease_seconds, channel=channel)
-    if int(time()) - claimed["attempt_started_at"] >= SUBMISSION_WINDOW:
+    if int(time()) - claimed["attempt_started_at"] >= int(os.environ.get("SUBMISSION_WINDOW_SECONDS", SUBMISSION_WINDOW)):
         jobs.change(claimed, status="FAILED", lease_until=0, error="SubmissionWindowExpired")
         return
     doc_id = claimed["doc_id"]
@@ -65,7 +65,7 @@ def process_uploads(event: dict, input_bucket: str, jobs: Jobs, textract: Any, c
             item = jobs.get(doc_id) or jobs.register(doc_id, bucket, key, version)
             # Resubmissions are owned by the completion delivery, not duplicate uploads.
             if item["attempt"] == 1:
-                submit(jobs, item, textract, channel, lease_seconds=INITIATOR_LEASE)
+                submit(jobs, item, textract, channel, lease_seconds=int(os.environ.get("PROCESSING_LEASE_SECONDS", INITIATOR_LEASE)))
         except Exception as error:
             failures += 1
             log("upload_error", record_index=index, error=error_code(error))
@@ -77,8 +77,11 @@ def runtime() -> tuple[Any, Jobs, Any]:
     import boto3
     from botocore.config import Config
 
-    config = Config(retries={"mode": "standard", "total_max_attempts": 3},
-                    connect_timeout=3, read_timeout=10)
+    config = Config(
+        retries={"mode": "standard", "total_max_attempts": int(os.environ["SDK_MAX_ATTEMPTS"])},
+        connect_timeout=int(os.environ["SDK_CONNECT_TIMEOUT_SECONDS"]),
+        read_timeout=int(os.environ["SDK_READ_TIMEOUT_SECONDS"]),
+    )
     session = boto3.session.Session()
     table = session.resource("dynamodb", config=config).Table(os.environ["JOB_TABLE"])
     return session, Jobs(table), config

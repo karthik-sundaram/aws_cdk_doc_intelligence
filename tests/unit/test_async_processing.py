@@ -221,7 +221,7 @@ def test_interrupted_resubmission_recovers_from_previous_notification(pipeline):
     with pytest.raises(Interrupted):
         finish(pipeline)
     assert jobs.get(DOC_ID)["status"] == "SUBMITTING"
-    now.return_value = 1200
+    now.return_value = 1230
     finish(pipeline)
     assert jobs.get(DOC_ID)["job_id"] == "job-2"
     assert textract.start_expense_analysis.call_args_list[1] == textract.start_expense_analysis.call_args_list[2]
@@ -257,7 +257,7 @@ def test_recovers_after_output_written_before_completion_checkpoint(pipeline, mo
             finish(pipeline)
     with pytest.raises(RetryDelivery, match="already claimed"):
         finish(pipeline)
-    now.return_value = 1200
+    now.return_value = 1230
     finish(pipeline)
     assert jobs.get(DOC_ID)["status"] == "COMPLETED"
     assert s3.put_object.call_count == 2

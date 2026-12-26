@@ -24,7 +24,7 @@ def test_storage_and_upload_trigger():
         "BillingMode": "PAY_PER_REQUEST", "KeySchema": [{"AttributeName": "doc_id", "KeyType": "HASH"}],
         "GlobalSecondaryIndexes": Match.absent(), "SSESpecification": {"SSEEnabled": True},
     })
-    for handler, timeout in [("start.lambda_handler", 45), ("complete.lambda_handler", 120)]:
+    for handler, timeout in [("start.lambda_handler", 45), ("complete.lambda_handler", 180)]:
         template.has_resource_properties("AWS::Lambda::Function", {
             "Runtime": "python3.12", "Handler": handler, "MemorySize": 256, "Timeout": timeout,
             "LoggingConfig": {"LogGroup": Match.any_value()},
@@ -56,7 +56,7 @@ def test_queue_failure_routes_and_event_source():
     failure_id = next(name for name in queues if name.startswith("InitiatorFailures"))
     assert all(queues[name]["Properties"]["MessageRetentionPeriod"] == 1209600 for name in [dlq_id, failure_id])
     template.has_resource_properties("AWS::SQS::Queue", {
-        "VisibilityTimeout": 720, "MessageRetentionPeriod": 345600,
+        "VisibilityTimeout": 1080, "MessageRetentionPeriod": 345600,
         "RedrivePolicy": {"maxReceiveCount": 5, "deadLetterTargetArn": {"Fn::GetAtt": [dlq_id, "Arn"]}},
     })
     template.has_resource_properties("AWS::Lambda::EventSourceMapping", {

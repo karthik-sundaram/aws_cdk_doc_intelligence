@@ -29,7 +29,7 @@ def test_isolated_vpc_and_endpoints():
     assert {association["Properties"]["RouteTableId"]["Ref"]
             for association in associations.values()} == set(routes)
 
-    template.resource_count_is("AWS::EC2::VPCEndpoint", 3)
+    template.resource_count_is("AWS::EC2::VPCEndpoint", 4)
     for service in ["s3", "dynamodb"]:
         template.has_resource_properties("AWS::EC2::VPCEndpoint", {
             "VpcEndpointType": "Gateway", "VpcId": {"Ref": vpc_id},
@@ -49,7 +49,7 @@ def test_isolated_vpc_and_endpoints():
 def test_worker_network_access_and_eni_permissions():
     template = stack_template()
     groups = template.find_resources("AWS::EC2::SecurityGroup")
-    assert len(groups) == 2
+    assert len(groups) == 3
     worker_group = next(name for name in groups if "LambdaSecurityGroup" in name)
     endpoint_group = next(name for name in groups if "TextractSecurityGroup" in name)
     worker_group_ref = {"Fn::GetAtt": [worker_group, "GroupId"]}
@@ -60,7 +60,7 @@ def test_worker_network_access_and_eni_permissions():
     assert placeholder["CidrIp"] == "255.255.255.255/32"
     assert placeholder["IpProtocol"] == "icmp"
     https = {"IpProtocol": "tcp", "FromPort": 443, "ToPort": 443}
-    template.resource_count_is("AWS::EC2::SecurityGroupIngress", 1)
+    template.resource_count_is("AWS::EC2::SecurityGroupIngress", 2)
     template.has_resource_properties("AWS::EC2::SecurityGroupIngress", {
         **https, "GroupId": endpoint_group_ref, "SourceSecurityGroupId": worker_group_ref,
     })
@@ -71,6 +71,7 @@ def test_worker_network_access_and_eni_permissions():
     worker_egress = groups[worker_group]["Properties"]["SecurityGroupEgress"]
     assert [{key: value for key, value in rule.items() if key != "Description"} for rule in worker_egress] == [
         {**https, "DestinationSecurityGroupId": endpoint_group_ref},
+        {**https, "DestinationSecurityGroupId": {"Fn::GetAtt": [next(name for name in groups if "BedrockSecurityGroup" in name), "GroupId"]}},
         *[
             {**https, "DestinationPrefixListId": {
                 "Fn::FindInMap": ["GatewayPrefixLists", {"Ref": "AWS::Region"}, service],

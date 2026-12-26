@@ -6,6 +6,7 @@ The pipeline processes synthetic PDF invoices asynchronously in AWS and writes v
 - [Lambda modules](invoice_lambda/): upload submission, completion, DynamoDB state, extraction and validation.
 - [Tests](tests/unit/) and [sample PDFs](sample_invoices/).
 - [Architecture and failure handling](ARCHITECTURE.md).
+- [Phase 4 infrastructure, evaluation matrix, and costs](PHASE4.md).
 
 ## Local setup and verification
 
@@ -23,7 +24,7 @@ Tests mock AWS clients, including Textract; they do not require AWS credentials.
 
 ## Deploy and test only after approval
 
-Use the existing CDK bootstrap in Ohio. Pause uploads and drain in-flight work before updating. Phase 3 should add network resources and update the existing Lambdas and execution policies in place. Do not proceed if the diff shows an unexpected replacement or deletion.
+Use the existing CDK bootstrap in Ohio. Pause uploads and drain in-flight work before updating. Phase 4 adds the Bedrock Runtime endpoint, guardrail/version and application profile. Review the VPC, execution policy, queue visibility and Lambda updates in place; stop on any unexpected replacement or deletion.
 
 ~~~powershell
 $env:AWS_REGION = 'us-east-2'
@@ -42,9 +43,11 @@ $outputBucket = $stackOutputs.OutputBucketName
 aws s3api get-bucket-versioning --bucket $inputBucket
 ~~~
 
-### Verify Phase 3 networking
+The default model is Ohio-local. Override settings where needed with CDK parameters ReviewModelId, ReviewTemperature, ReviewMaxTokens, and ReviewNativeSchema; reverify model capability and availability before switching. Updating the model may replace the Phase 4 application profile.
 
-After an approved deployment, wait for both functions to show Active/Successful. Check that they use the same VPC, two subnets, and worker security group. Verify all three endpoints are available and the gateway endpoints list both route tables.
+### Verify private networking
+
+After an approved deployment, wait for both functions to show Active/Successful. Check that they use the same VPC, two subnets, and worker security group. Verify all four endpoints are available and the gateway endpoints list both route tables.
 
 ~~~powershell
 foreach ($functionName in @($stackOutputs.ProcessorFunctionName, $stackOutputs.CompletionFunctionName)) {
@@ -53,12 +56,24 @@ foreach ($functionName in @($stackOutputs.ProcessorFunctionName, $stackOutputs.C
 aws ec2 describe-vpc-endpoints --filters "Name=vpc-id,Values=$($stackOutputs.InvoiceVpcId)" --query 'VpcEndpoints[].{Service:ServiceName,State:State,Type:VpcEndpointType,PrivateDNS:PrivateDnsEnabled,Subnets:SubnetIds,RouteTables:RouteTableIds}'
 ~~~
 
-### Upload and check results
+### Run the ten-invoice live evaluation
+
+This uploads synthetic PDFs under phase4-evaluation/, creates new input versions, and incurs AWS charges. Run only after deployment approval. The script prints pass/fail per invoice rather than contents.
+
+~~~powershell
+uv pip install --python .venv/Scripts/python.exe 'boto3[crt]'
+$env:PYTHONPATH = "$PWD\invoice_lambda"
+python scripts/phase4_live.py --run-live --stack $stack
+~~~
+
+Inspect the Completion log's ai_review events and the HospitalInvoiceIntelligence/Bedrock CloudWatch metric namespace. Guardrail or local rejections must have invoked=false. For ordinary Phase 2 checks, use the manual steps below.
+
+### Upload and check results manually
 
 After versioning is first enabled, [AWS recommends waiting 15 minutes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/versioning-workflows.html) before writes. Phase 1 objects with null version IDs are not processed automatically; re-upload the samples to create real versions.
 
 ~~~powershell
-aws s3 cp ./sample_invoices/ "s3://$inputBucket/" --recursive --exclude '*' --include '*.pdf'
+aws s3 cp ./sample_invoices/ "s3://$inputBucket/" --recursive --exclude '*' --include 'INV-10[1-4].pdf'
 aws s3 ls "s3://$outputBucket/results/by-document/" --recursive
 
 # Paste an object key from the listing, including its results/by-document/ prefix.
@@ -111,3 +126,13 @@ Destroy schedules deletion of the SNS encryption key. Use the S3 console's **Emp
 Phase 3 adds about **$14.60 per 730-hour month** for the Textract interface endpoint across two AZs at $0.01/AZ-hour, plus data processing (about $0.01/GB in the first tier). S3 and DynamoDB gateway endpoints have no endpoint fee. See [AWS PrivateLink pricing](https://aws.amazon.com/privatelink/pricing/); the interface endpoint incurs hourly charges even when the pipeline is idle.
 
 Four single-page analyses at an assumed [$0.01/page](https://aws.amazon.com/textract/pricing/) cost about **$0.04**, before credits or retries; verify the regional price in Ohio. A [customer-managed KMS key](https://aws.amazon.com/kms/pricing/) adds about **$1/month prorated** while active, plus negligible request charges at this volume. The first two rotations can add key-version charges if the stack is kept long term. With four uploads, one completion each and small files, baseline Lambda, SNS, SQS, DynamoDB, CloudWatch and S3 usage should be cents or less; SQS idle polling, repeated analysis, retained versions and table growth can add to this. This is not a spending cap.
+
+## Environment configuration (V1)
+
+The [Dev YAML](config/dev.yaml) is the source for CDK defaults: AWS target, isolated VPC/subnets/endpoints, worker resources and concurrency, queue settings, processing leases and SDK retries, Bedrock settings, guardrail policy and log retention. The loader rejects missing, duplicate or unknown keys, invalid values, and unsafe timing combinations. CDK passes runtime settings as Lambda environment variables; runtime code does not read YAML. Leave secrets out of these files. IDs and ARNs created by CloudFormation continue to be resolved from CDK resource references.
+
+This app deploys **Dev only**. Dev is the default; you can make it explicit with `cdk synth -c environment=dev --no-lookups` or PowerShell `$env:INVOICE_ENV = 'dev'`. The app rejects non-Dev selections (including the `env` context alias) and checks the AWS account and region supplied by CDK against Dev. Use the repository CDK app, not a saved assembly, for deployment so that these checks run. This is an app-level safeguard, not an account-level deployment policy.
+
+The existing Bedrock CloudFormation parameters remain compatible; YAML supplies their defaults. Explicit parameter values on the deployed stack can take precedence. AI defaults to enabled. In a fresh isolated environment, disable both `ai.enabled` and `vpc.endpoints.bedrock_runtime` to omit Bedrock resources and keep deterministic processing. Changing these switches on a deployed AI-enabled stack would remove its Bedrock resources: review the diff before any such change. Increase the guardrail policy revision when changing its settings to publish a new version.
+
+[UAT](config/uat.yaml) and [Prod](config/prod.yaml) are placeholders that currently mirror Dev; the loader can validate them, but the CDK app will not deploy them. When enabling those environments, use distinct accounts and stack names, bootstrap each target deliberately, and configure separate deployment roles and approvals. Typically customize account/region, ownership and subnet layout, regional endpoint support, quotas/concurrency and queue limits, log retention, model and PII policy. Provision and verify region-specific AWS-managed prefix lists before enabling a new region; their IDs are deliberately kept out of YAML. Compare each environment's template and verify the pipeline on synthetic invoices before promotion.
