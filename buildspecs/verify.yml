@@ -1,0 +1,15 @@
+﻿version: 0.2
+phases:
+  install:
+    runtime-versions:
+      python: '3.12'
+    commands:
+      - python -m pip install -r requirements-ci.txt
+  build:
+    commands:
+      - mkdir -p verification
+      - python scripts/pipeline_release.py verify-commit
+      - PYTHONPATH=invoice_lambda python scripts/phase4_live.py --run-live --stack "$APPLICATION_STACK" --allow-phase4-baseline --report verification/results.json
+artifacts:
+  files:
+    - verification/**/*

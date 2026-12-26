@@ -1,0 +1,13 @@
+﻿version: 0.2
+phases:
+  install:
+    runtime-versions:
+      python: '3.12'
+      nodejs: '22'
+    commands:
+      - python -m pip install -r reports/requirements-ci.txt
+      - npm install -g aws-cdk@2.1152.0
+  build:
+    commands:
+      - python reports/scripts/pipeline_release.py check-deploy
+      - cdk deploy "$APPLICATION_STACK" --app cdk.out --exclusively --require-approval never --ci --no-lookups

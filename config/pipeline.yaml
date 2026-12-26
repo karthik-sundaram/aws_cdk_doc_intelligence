@@ -1,0 +1,17 @@
+﻿environment: dev
+github:
+  owner: karthik-sundaram
+  repository: aws_cdk_doc_intelligence
+  branch: main
+  trusted_pr_actor_ids: ["35342953"]
+connection:
+  arn: null
+  name: invoice-github
+build:
+  compute: SMALL
+  timeout_minutes: 30
+artifact_retention_days: 30
+reviewer:
+  model_id: "openai.gpt-oss-20b-1:0"
+  max_tokens: 2048
+  temperature: 0
