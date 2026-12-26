@@ -166,3 +166,7 @@ aws cloudwatch set-alarm-state --region us-east-2 --alarm-name "$stack-Initiator
 Check the alarm's **History** and the subscribed inbox. CloudWatch reevaluates the metric and resets this temporary state automatically. This tests CloudWatch-to-SNS delivery without submitting an invoice.
 
 Phase 5A adds one dashboard, nine standard alarms, one log metric filter, and the operational SNS topic with its publish policy and optional subscription. No existing runtime roles or resources are changed. Budget about **$4.30/month** at [CloudWatch list rates](https://aws.amazon.com/cloudwatch/pricing/) before free-tier allowances: $3 for the dashboard, about $1 for ten alarm metric evaluations (the math alarm watches two metrics), and $0.30 for the derived metric. SNS deliveries and any dashboard/query activity are additional usage. Existing metrics and log ingestion are not new costs.
+
+## Phase 5B: Dev CI/CD
+
+See [the CI/CD runbook](CICD.md) for the separate pipeline stack, GitHub connection and branch protection, artifact review, Dev approval, and teardown. The invoice stack is not self-mutating. The pipeline only deploys to the existing Dev application stack and does not deploy itself.

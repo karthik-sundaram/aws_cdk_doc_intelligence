@@ -1,0 +1,15 @@
+﻿version: 0.2
+phases:
+  install:
+    runtime-versions:
+      python: '3.12'
+    commands:
+      - python -m pip install -r requirements-ci.txt
+  build:
+    commands:
+      - mkdir -p review
+      - python -m scripts.infrastructure_review --validation "$CODEBUILD_SRC_DIR_Validated/reports" --output review/ai-review.md
+      - cp "$CODEBUILD_SRC_DIR_Validated/reports/release.json" review/approved-input.json
+artifacts:
+  files:
+    - review/**/*

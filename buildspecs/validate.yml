@@ -1,0 +1,36 @@
+﻿version: 0.2
+phases:
+  install:
+    runtime-versions:
+      python: '3.12'
+      nodejs: '22'
+    commands:
+      - python -m pip install -r requirements-ci.txt
+      - npm install -g aws-cdk@2.1152.0
+  build:
+    commands:
+      - mkdir -p reports
+      - python -m pytest -q --junitxml=reports/pytest.xml
+      - python -c 'from hospital_invoice_intelligence.configuration import ENVIRONMENTS, load_config; [load_config(env) for env in ENVIRONMENTS]'
+      - cdk synth -c environment=dev --no-lookups --quiet
+      - python scripts/pipeline_release.py validate
+      - |
+        if [ "${PR_REVIEW:-false}" = "true" ]; then
+          echo template > reports/diff-mode.txt
+          cdk diff --method=template --app cdk.out --template reports/deployed.json --no-lookups > reports/cdk-diff.txt 2>&1
+        else
+          echo change-set > reports/diff-mode.txt
+          python scripts/pipeline_release.py prepare-preview
+          cdk diff "$APPLICATION_STACK" --method=change-set --app preview.out --no-lookups > reports/cdk-diff.txt 2>&1
+        fi
+      - python scripts/pipeline_release.py record-changes
+      - cp -r scripts buildspecs requirements-ci.txt reports/
+      - |
+        if [ "${PR_REVIEW:-false}" = "true" ]; then
+          python -m scripts.infrastructure_review --validation reports --output reports/ai-review.md || exit 1
+          cat reports/ai-review.md
+        fi
+artifacts:
+  files:
+    - reports/**/*
+    - cdk.out/**/*
