@@ -1,0 +1,66 @@
+﻿aws:
+  account: "454239214733"
+  region: us-east-2
+vpc:
+  cidr: 10.0.0.0/16
+  availability_zones: 2
+  subnet_prefix: 24
+  endpoints:
+    s3: true
+    dynamodb: true
+    textract: true
+    bedrock_runtime: true
+    private_dns: true
+lambda:
+  initiator:
+    memory_mb: 256
+    timeout_seconds: 45
+    reserved_concurrency: null
+  completion:
+    memory_mb: 256
+    timeout_seconds: 180
+    reserved_concurrency: null
+sqs:
+  visibility_seconds: 1080
+  retention_days: 4
+  failure_retention_days: 14
+  max_receive_count: 5
+  batch_size: 1
+  max_concurrency: 10
+  initiator_retries: 2
+  initiator_max_event_age_seconds: 7200
+processing:
+  initiator_lease_seconds: 60
+  completion_lease_seconds: 210
+  submission_window_seconds: 518400
+  max_textract_attempts: 3
+  sdk:
+    connect_timeout_seconds: 3
+    read_timeout_seconds: 10
+    max_attempts: 3
+ai:
+  enabled: true
+  model_id: "openai.gpt-oss-20b-1:0"
+  max_tokens: 768
+  temperature: 0
+  native_schema: true
+  max_input_chars: 6000
+  min_call_budget_ms: 45000
+  sdk:
+    connect_timeout_seconds: 2
+    read_timeout_seconds: 12
+    max_attempts: 2
+  guardrail:
+    revision: 1
+    prompt_attack_strength: HIGH
+    pii_block_types:
+      - EMAIL
+      - PHONE
+      - US_SOCIAL_SECURITY_NUMBER
+      - US_BANK_ACCOUNT_NUMBER
+      - US_BANK_ROUTING_NUMBER
+      - CREDIT_DEBIT_CARD_NUMBER
+    blocked_input_message: Invoice content requires manual review.
+    blocked_output_message: Recommendation requires manual review.
+logs:
+  retention: ONE_WEEK
