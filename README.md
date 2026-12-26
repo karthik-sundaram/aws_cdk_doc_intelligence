@@ -73,6 +73,9 @@ Inspect the Completion log's ai_review events and the HospitalInvoiceIntelligenc
 After versioning is first enabled, [AWS recommends waiting 15 minutes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/versioning-workflows.html) before writes. Phase 1 objects with null version IDs are not processed automatically; re-upload the samples to create real versions.
 
 ~~~powershell
+if ([string]::IsNullOrWhiteSpace($inputBucket)) {
+    throw 'Input bucket is unset. Load the CloudFormation stack outputs above in this PowerShell session.'
+}
 aws s3 cp ./sample_invoices/ "s3://$inputBucket/" --recursive --exclude '*' --include 'INV-10[1-4].pdf'
 aws s3 ls "s3://$outputBucket/results/by-document/" --recursive
 
@@ -136,3 +139,30 @@ This app deploys **Dev only**. Dev is the default; you can make it explicit with
 The existing Bedrock CloudFormation parameters remain compatible; YAML supplies their defaults. Explicit parameter values on the deployed stack can take precedence. AI defaults to enabled. In a fresh isolated environment, disable both `ai.enabled` and `vpc.endpoints.bedrock_runtime` to omit Bedrock resources and keep deterministic processing. Changing these switches on a deployed AI-enabled stack would remove its Bedrock resources: review the diff before any such change. Increase the guardrail policy revision when changing its settings to publish a new version.
 
 [UAT](config/uat.yaml) and [Prod](config/prod.yaml) are placeholders that currently mirror Dev; the loader can validate them, but the CDK app will not deploy them. When enabling those environments, use distinct accounts and stack names, bootstrap each target deliberately, and configure separate deployment roles and approvals. Typically customize account/region, ownership and subnet layout, regional endpoint support, quotas/concurrency and queue limits, log retention, model and PII policy. Provision and verify region-specific AWS-managed prefix lists before enabling a new region; their IDs are deliberately kept out of YAML. Compare each environment's template and verify the pipeline on synthetic invoices before promotion.
+
+## Monitoring and alerts (Phase 5A)
+
+After approved deployment, open CloudWatch **Dashboards** in Ohio and select the dashboard named by the **MonitoringDashboardName** stack output. Its three sections show Lambda health, queue and DynamoDB health, and existing Bedrock metrics. **OperationalAlertsTopicArn** identifies the separate SNS topic for alarms; Textract completion notifications are unchanged.
+
+| Alarm | Default evaluation | What to check |
+| --- | --- | --- |
+| Initiator / Completion errors | Sum ≥3 in one 5-minute period, per function | Function logs and recent retry/failure events |
+| Initiator / Completion throttles | Sum ≥1 in each of three consecutive 1-minute periods | Function concurrency, queue backlog, and regional limits |
+| Initiator failures / Completion DLQ | Maximum ≥1 visible message in one minute, per queue | Failure metadata; investigate before redriving |
+| Completion queue oldest age | Maximum >300 seconds in one minute | Completion throughput and repeated processing failures |
+| AI inference fallback rate | >10% in a 5-minute period with ≥20 invocation attempts | AI diagnostics and service failures |
+| Bedrock inference latency | Average >5,000 ms in each of three consecutive 1-minute periods | Bedrock latency, retries, and token counts |
+
+Missing data is not breaching. Sustained alarms require every configured period to breach. The **Fallbacks** count still includes pre-inference failures; the rate instead uses a log-derived count of records where both **Invocations = 1** and **Fallbacks = 1**, divided by the existing EMF invocation attempts for the same period. The chart shows zero for windows with no invocations; the alarm additionally suppresses low-volume windows. The filter counts only logs arriving after deployment. Existing EMF metrics are undimensioned and should not be shared with another stack in the same account and region without revisiting metric isolation.
+
+To opt into email, set **monitoring.alert_email** in [Dev configuration](config/dev.yaml) before deployment, then click **Confirm subscription** in the SNS email. A null address creates no subscription. Thresholds, evaluation windows, and monitoring enablement are defined in the same configuration. The chart and two AI alarms are omitted when AI is disabled.
+
+To verify delivery after confirmation, choose a test window and confirm the Dev initiator errors alarm is **OK** and actions are enabled. Then temporarily change its state:
+
+~~~powershell
+aws cloudwatch set-alarm-state --region us-east-2 --alarm-name "$stack-InitiatorErrors" --state-value ALARM --state-reason 'Planned Dev notification test'
+~~~
+
+Check the alarm's **History** and the subscribed inbox. CloudWatch reevaluates the metric and resets this temporary state automatically. This tests CloudWatch-to-SNS delivery without submitting an invoice.
+
+Phase 5A adds one dashboard, nine standard alarms, one log metric filter, and the operational SNS topic with its publish policy and optional subscription. No existing runtime roles or resources are changed. Budget about **$4.30/month** at [CloudWatch list rates](https://aws.amazon.com/cloudwatch/pricing/) before free-tier allowances: $3 for the dashboard, about $1 for ten alarm metric evaluations (the math alarm watches two metrics), and $0.30 for the derived metric. SNS deliveries and any dashboard/query activity are additional usage. Existing metrics and log ingestion are not new costs.

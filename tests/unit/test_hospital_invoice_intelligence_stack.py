@@ -70,7 +70,9 @@ def test_queue_failure_routes_and_event_source():
     template.has_resource_properties("AWS::SNS::Topic", {
         "TopicName": Match.string_like_regexp("^AmazonTextract"), "KmsMasterKeyId": Match.any_value(),
     })
-    topic_id, = template.find_resources("AWS::SNS::Topic")
+    topic_id, = template.find_resources("AWS::SNS::Topic", {
+        "Properties": {"TopicName": Match.string_like_regexp("^AmazonTextract")},
+    })
     template.has_resource_properties("AWS::SNS::Subscription", {
         "Protocol": "sqs", "RawMessageDelivery": True, "TopicArn": {"Ref": topic_id},
         "Endpoint": {"Fn::GetAtt": [queue_id, "Arn"]},
@@ -95,7 +97,9 @@ def test_role_scopes():
     assert trust["Condition"]["StringEquals"] == {"aws:SourceAccount": {"Ref": "AWS::AccountId"}}
     assert "aws:SourceArn" in trust["Condition"]["ArnLike"]
 
-    topic_id, = template.find_resources("AWS::SNS::Topic")
+    topic_id, = template.find_resources("AWS::SNS::Topic", {
+        "Properties": {"TopicName": Match.string_like_regexp("^AmazonTextract")},
+    })
     table_id, = template.find_resources("AWS::DynamoDB::Table")
     buckets = template.find_resources("AWS::S3::Bucket")
     input_id = next(name for name in buckets if name.startswith("InputBucket"))

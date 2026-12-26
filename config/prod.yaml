@@ -64,3 +64,14 @@ ai:
     blocked_output_message: Recommendation requires manual review.
 logs:
   retention: ONE_WEEK
+
+monitoring:
+  enabled: true
+  alert_email: null
+  alarms:
+    lambda_errors: {threshold: 3, period_minutes: 5, evaluation_periods: 1}
+    lambda_throttles: {threshold: 1, period_minutes: 1, evaluation_periods: 3}
+    failure_queue: {threshold: 1, period_minutes: 1, evaluation_periods: 1}
+    queue_age: {threshold: 300, period_minutes: 1, evaluation_periods: 1}
+    ai_fallback_rate: {threshold: 10, period_minutes: 5, evaluation_periods: 1, min_invocations: 20}
+    bedrock_latency: {threshold: 5000, period_minutes: 1, evaluation_periods: 3}

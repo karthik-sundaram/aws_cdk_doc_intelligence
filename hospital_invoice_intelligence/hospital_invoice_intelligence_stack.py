@@ -18,6 +18,7 @@ from aws_cdk import aws_sqs as sqs
 from constructs import Construct
 
 from hospital_invoice_intelligence.configuration import load_config
+from hospital_invoice_intelligence.monitoring import InvoiceMonitoring
 
 
 ENI_ACTIONS = [
@@ -163,6 +164,16 @@ class HospitalInvoiceIntelligenceStack(Stack):
         completion.add_event_source(sources.SqsEventSource(
             queue, batch_size=queue_config["batch_size"], max_concurrency=queue_config["max_concurrency"],
         ))
+
+        monitoring_settings = self.config["monitoring"]
+        if monitoring_settings["enabled"]:
+            monitoring = InvoiceMonitoring(
+                self, "Monitoring", settings=monitoring_settings, ai_enabled=ai_enabled,
+                initiator=initiator, completion=completion, completion_logs=completion_logs,
+                queue=queue, initiator_failures=failures, completion_dlq=dead_letters, jobs=jobs,
+            )
+            CfnOutput(self, "MonitoringDashboardName", value=monitoring.dashboard.dashboard_name)
+            CfnOutput(self, "OperationalAlertsTopicArn", value=monitoring.topic.topic_arn)
 
         for name, value in {
             "InputBucketName": input_bucket.bucket_name,

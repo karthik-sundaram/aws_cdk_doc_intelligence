@@ -46,6 +46,11 @@ WORKER = {
     "memory_mb": integer(128, 10240), "timeout_seconds": integer(1, 900),
     "reserved_concurrency": lambda value: value is None or integer(1, 1000)(value),
 }
+ALARM = {
+    "threshold": integer(1, 1_000_000),
+    "period_minutes": integer(1, 60),
+    "evaluation_periods": integer(1, 20),
+}
 PII_TYPES = {
     "ADDRESS", "AGE", "AWS_ACCESS_KEY", "AWS_SECRET_KEY", "CA_HEALTH_NUMBER",
     "CA_SOCIAL_INSURANCE_NUMBER", "CREDIT_DEBIT_CARD_CVV", "CREDIT_DEBIT_CARD_EXPIRY",
@@ -57,6 +62,17 @@ PII_TYPES = {
     "US_SOCIAL_SECURITY_NUMBER", "VEHICLE_IDENTIFICATION_NUMBER",
 }
 SCHEMA = {
+    "monitoring": {
+        "enabled": flag,
+        "alert_email": lambda value: value is None or matches(r"[^\s@]+@[^\s@]+\.[^\s@]+")(value),
+        "alarms": {
+            **dict.fromkeys(("lambda_errors", "lambda_throttles", "failure_queue", "queue_age",
+                             "bedrock_latency"), ALARM),
+            "ai_fallback_rate": {
+                **ALARM, "threshold": integer(1, 100), "min_invocations": integer(1, 100_000),
+            },
+        },
+    },
     "aws": {"account": matches(r"\d{12}"), "region": matches(r"[a-z]{2}(?:-[a-z]+)+-\d+")},
     "vpc": {"cidr": matches(r"[0-9./]+"), "availability_zones": integer(2, 3),
             "subnet_prefix": integer(16, 28), "endpoints": dict.fromkeys(
